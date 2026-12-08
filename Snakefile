@@ -123,7 +123,8 @@ if de_novo:
     targets += expand(
         out_dir + '/{sample}.{suffix}',
         sample=input_map['sample'],
-        suffix=['R1.fastqc.html', 'R2.fastqc.html', 'assembly.coverage.tsv', 'assembly.flagstat.txt'],
+        suffix=['R1.fastqc.html', 'R2.fastqc.html', 'assembly.coverage.tsv',
+                'assembly.flagstat.txt', 'assembly-report.html'],
     )
 else:
     targets += [
@@ -382,6 +383,7 @@ rule assembly_coverage:
     output:
         coverage = out_dir + '/{sample}.assembly.coverage.tsv',
         flagstat = out_dir + '/{sample}.assembly.flagstat.txt',
+        depth = temp(smp_tmp + '/{sample}/assembly.depth.tsv'),
     params:
         work = work_dir('assembly_coverage'),
     log:
@@ -396,8 +398,32 @@ rule assembly_coverage:
                 | samtools sort -T sort -o assembly.bam -
             samtools coverage assembly.bam > {output.coverage:q}
             samtools flagstat assembly.bam > {output.flagstat:q}
+            samtools depth -aa assembly.bam > {output.depth:q}
         )
         rm -rf {params.work:q}
+        '''
+
+
+rule assembly_report:
+    singularity: 'docker://kazakovaem/plasmid:1.0.0'
+    input:
+        generator = str(Path(workflow.basedir) / 'scripts' / 'assembly_report.py'),
+        coverage = rules.assembly_coverage.output.coverage,
+        flagstat = rules.assembly_coverage.output.flagstat,
+        depth = rules.assembly_coverage.output.depth,
+        fastqc_r1 = rules.fastqc.output.zip1,
+        fastqc_r2 = rules.fastqc.output.zip2,
+    output:
+        html = out_dir + '/{sample}.assembly-report.html',
+    params:
+        name = lambda wildcards: get_sample(wildcards)['name'],
+    log:
+        sample_log('assembly_report')
+    shell:
+        LOG + '''
+        python3 {input.generator:q} --sample={params.name:q} --coverage {input.coverage:q} \
+            --flagstat {input.flagstat:q} --depth {input.depth:q} --fastqc {input.fastqc_r1:q} \
+            {input.fastqc_r2:q} --output {output.html:q}
         '''
 
 
