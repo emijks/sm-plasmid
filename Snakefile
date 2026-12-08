@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(workflow.basedir) / 'scripts'))
-from samples import map_samples  # noqa: E402  (общий модуль со scripts/make_status_table.py)
+from samples import map_de_novo_samples, map_samples  # noqa: E402
 from ref2fa import FORMATS as REF_FORMATS, ref_format  # noqa: E402  (Biopython здесь не нужен)
 
 
@@ -12,7 +12,8 @@ from ref2fa import FORMATS as REF_FORMATS, ref_format  # noqa: E402  (Biopython 
 
 
 seq_dir = str(Path(config['seq_dir']).resolve().absolute())   # только чтение
-ref_dir = str(Path(config['ref_dir']).resolve().absolute())   # только чтение
+de_novo = config.get('de_novo', False)
+ref_dir = None if de_novo else Path(config['ref_dir']).resolve()
 tmp_dir = str(Path(config['tmp_dir']).resolve().absolute())   # каталог прогона (plasmid.py)
 out_dir = str(Path(config['out_dir']).resolve().absolute())   # только результаты
 
@@ -30,9 +31,17 @@ smp_tmp = tmp_dir + '/samples'
 def map_input() -> pd.DataFrame:
     """Образцы для обработки; печатает таблицу запуска, затем список пропущенных строк."""
     input_map_data, problems = [], []
-    for rec in map_samples(config['table'], seq_dir, ref_dir, config['seq_format']):
+    if de_novo:
+        try:
+            samples = map_de_novo_samples(config['table'], seq_dir)
+        except (OSError, ValueError) as error:
+            sys.exit(f'Cannot read sample CSV: {error}')
+    else:
+        samples = map_samples(config['table'], seq_dir, ref_dir, config['seq_format'])
+
+    for rec in samples:
         # Лишние и недостающие символы, кириллица в латинице - база эксель данных
-        if not rec['ref_ok']:
+        if not de_novo and not rec['ref_ok']:
             problems.append(f'{rec["name"]}: reference "{rec["ref_fname"]}" not found in "{ref_dir}"')
             continue
         if not rec['fastq_ok']:
@@ -41,7 +50,7 @@ def map_input() -> pd.DataFrame:
         if rec['order'] is None:
             problems.append(f'{rec["name"]}: warning: order not recognized in sample name '
                             f'(expected <RunID>_SEQ-<N>-<item>_<SampleID>), results go to "{out_dir}/{rec["out_key"]}.*"')
-        if ref_format(rec['ref_fname']) is None:
+        if not de_novo and ref_format(rec['ref_fname']) is None:
             problems.append(f'{rec["name"]}: reference "{rec["ref_fname"]}" has unsupported format, '
                             f'expected one of: {", ".join(REF_FORMATS)}')
             continue
@@ -55,6 +64,8 @@ def map_input() -> pd.DataFrame:
         'files': [', '.join(Path(f).name for pair in zip(r1, r2) for f in pair)
                   for r1, r2 in zip(input_map['r1'], input_map['r2'])],
     })
+    if de_novo:
+        launch = launch.drop(columns='reference')
     print(launch.to_string(index=False) if not launch.empty else 'No samples to process', flush=True)
     if problems:
         print(f'\nSkipped rows and warnings ({len(problems)}):', flush=True)
@@ -82,9 +93,9 @@ def get_ref(suffix: str, wildcards) -> str:
 #   <out-dir>/logs/summary_table.log
 log_dir = out_dir + '/logs'
 if config.get('quiet_tools', True):
-    LOG = 'exec > "{log}" 2>&1\n'
+    LOG = 'exec > {log:q} 2>&1\n'
 else:
-    LOG = 'exec > >(tee "{log}") 2>&1\n'
+    LOG = 'exec > >(tee {log:q}) 2>&1\n'
 
 
 def sample_log(rule_name: str) -> str:
@@ -107,14 +118,26 @@ wildcard_constraints:
     ref_fname = r'[^/]+',
 
 
-rule all:
-    input:
+targets = expand(out_dir + '/{sample}.assembly.fasta', sample=input_map['sample'])
+if de_novo:
+    targets += expand(
+        out_dir + '/{sample}.{suffix}',
+        sample=input_map['sample'],
+        suffix=['R1.fastqc.html', 'R2.fastqc.html', 'assembly.coverage.tsv', 'assembly.flagstat.txt'],
+    )
+else:
+    targets += [
         expand(out_dir + '/{sample}.bam', sample=input_map['sample']),
         expand(out_dir + '/{sample}.vcf', sample=input_map['sample']),
         expand(out_dir + '/{sample}.consensus.fasta', sample=input_map['sample']),
-        expand(out_dir + '/{sample}.assembly.fasta', sample=input_map['sample']),
         expand(out_dir + '/{sample}.report.html', sample=input_map['sample']),
-        out_dir + '/summary.tsv'
+        out_dir + '/summary.tsv',
+    ]
+
+
+rule all:
+    input:
+        targets
 
 
 rule ref2fa:
@@ -123,7 +146,7 @@ rule ref2fa:
     threads: 1
     singularity: 'docker://kazakovaem/plasmid:1.0.0'
     input:
-        ref = ref_dir + '/{ref_fname}',
+        ref = lambda wildcards: str(ref_dir / wildcards.ref_fname),
     output:
         ref_fa = temp(ref_tmp + '/{ref_fname}.fa')
     log:
@@ -182,8 +205,8 @@ rule concat_lanes:
         sample_log('concat_lanes')
     shell:
         LOG + '''
-        cat {input.r1:q} > "{output.r1}"
-        cat {input.r2:q} > "{output.r2}"
+        cat {input.r1:q} > {output.r1:q}
+        cat {input.r2:q} > {output.r2:q}
         '''
 
 
@@ -196,17 +219,21 @@ rule fastqc:
     output:
         zip1 = temp(smp_tmp + '/{sample}/R1.fastqc.zip'),
         zip2 = temp(smp_tmp + '/{sample}/R2.fastqc.zip'),
+        html1 = out_dir + '/{sample}.R1.fastqc.html' if de_novo else temp(smp_tmp + '/{sample}/R1.fastqc.html'),
+        html2 = out_dir + '/{sample}.R2.fastqc.html' if de_novo else temp(smp_tmp + '/{sample}/R2.fastqc.html'),
     params:
         work = work_dir('fastqc'),
     log:
         sample_log('fastqc')
     shell:
         LOG + '''
-        rm -rf "{params.work}" && mkdir -p "{params.work}"
-        fastqc "{input.r1}" "{input.r2}" -o "{params.work}" -q -t {threads}
-        mv "{params.work}/R1.concat_fastqc.zip" "{output.zip1}"
-        mv "{params.work}/R2.concat_fastqc.zip" "{output.zip2}"
-        rm -rf "{params.work}"
+        rm -rf {params.work:q} && mkdir -p {params.work:q}
+        fastqc {input.r1:q} {input.r2:q} -o {params.work:q} -q -t {threads}
+        mv {params.work:q}/R1.concat_fastqc.zip {output.zip1:q}
+        mv {params.work:q}/R2.concat_fastqc.zip {output.zip2:q}
+        mv {params.work:q}/R1.concat_fastqc.html {output.html1:q}
+        mv {params.work:q}/R2.concat_fastqc.html {output.html2:q}
+        rm -rf {params.work:q}
         '''
 
 
@@ -229,12 +256,12 @@ rule trim:
     shell:
         LOG + '''
         trimmomatic PE -threads {threads} \
-            "{input.r1}" \
-            "{input.r2}" \
-            "{output.r1p}" \
-            "{output.r1u}" \
-            "{output.r2p}" \
-            "{output.r2u}" \
+            {input.r1:q} \
+            {input.r2:q} \
+            {output.r1p:q} \
+            {output.r1u:q} \
+            {output.r2p:q} \
+            {output.r2u:q} \
             ILLUMINACLIP:{params.adapters} \
             LEADING:10 TRAILING:10 SLIDINGWINDOW:4:20 MINLEN:{params.minlen}
         '''
@@ -332,17 +359,46 @@ rule assembly:
         sample_log('assembly')
     shell:
         LOG + """
-        rm -rf "{params.work}"
+        rm -rf {params.work:q}
         /usr/bin/python3.8 /SPAdes-4.2.0/bin/spades.py \
-            -1 "{input.r1}" \
-            -2 "{input.r2}" \
+            -1 {input.r1:q} \
+            -2 {input.r2:q} \
             -t {threads} \
-            -o "{params.work}"
+            -o {params.work:q}
 
-        cp "{params.work}/contigs.fasta" "{output.fasta}"
+        cp {params.work:q}/contigs.fasta {output.fasta:q}
 
-        rm -rf "{params.work}"
+        rm -rf {params.work:q}
         """
+
+
+rule assembly_coverage:
+    threads: 4
+    singularity: 'docker://kazakovaem/plasmid:1.0.0'
+    input:
+        fasta = rules.assembly.output.fasta,
+        r1 = rules.trim.output.r1p,
+        r2 = rules.trim.output.r2p,
+    output:
+        coverage = out_dir + '/{sample}.assembly.coverage.tsv',
+        flagstat = out_dir + '/{sample}.assembly.flagstat.txt',
+    params:
+        work = work_dir('assembly_coverage'),
+    log:
+        sample_log('assembly_coverage')
+    shell:
+        LOG + '''
+        rm -rf {params.work:q} && mkdir -p {params.work:q}
+        (
+            cd {params.work:q}
+            bwa-mem2 index -p assembly {input.fasta:q}
+            bwa-mem2 mem -t {threads} assembly {input.r1:q} {input.r2:q} \
+                | samtools sort -T sort -o assembly.bam -
+            samtools coverage assembly.bam > {output.coverage:q}
+            samtools flagstat assembly.bam > {output.flagstat:q}
+        )
+        rm -rf {params.work:q}
+        '''
 
 
 rule igv:

@@ -7,6 +7,7 @@ import shlex
 import shutil
 import sys
 from pathlib import Path
+from typing import Optional
 
 import snakemake
 from snakemake.resources import DefaultResources
@@ -24,14 +25,17 @@ RUN_MARKER = '.sm-plasmid-run'  # отличает каталог прогона
 RUN_LOCK = '.lock'              # один прогон на -o одновременно
 
 
-def check_dirs(seq_dir: Path, ref_dir: Path, out_dir: Path, tmp_dir: Path) -> None:
+def check_dirs(seq_dir: Path, ref_dir: Optional[Path], out_dir: Path, tmp_dir: Path) -> None:
     """-s/-r только читаются; -o и -t не должны пересекаться ни с ними, ни друг с другом."""
     def nested(a: Path, b: Path) -> bool:
         return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
-    pairs = [('--out-dir', out_dir, '--seq-dir', seq_dir), ('--out-dir', out_dir, '--ref-dir', ref_dir),
-             ('--tmp-dir', tmp_dir, '--seq-dir', seq_dir), ('--tmp-dir', tmp_dir, '--ref-dir', ref_dir),
+    pairs = [('--out-dir', out_dir, '--seq-dir', seq_dir),
+             ('--tmp-dir', tmp_dir, '--seq-dir', seq_dir),
              ('--tmp-dir', tmp_dir, '--out-dir', out_dir)]
+    if ref_dir is not None:
+        pairs.extend([('--out-dir', out_dir, '--ref-dir', ref_dir),
+                      ('--tmp-dir', tmp_dir, '--ref-dir', ref_dir)])
     for name_a, a, name_b, b in pairs:
         if nested(a, b):
             sys.exit(f'{name_a} "{a}" and {name_b} "{b}" must not be the same or nested')
@@ -68,9 +72,11 @@ def open_run_dir(run: Path):
 
 if __name__ == '__main__':
     argparser = argparse.ArgumentParser()
-    argparser.add_argument('-x', '--table', required=True)
+    argparser.add_argument('-x', '--table', required=True, help='XLSX sample/reference table, or CSV with Sample for --de-novo')
     argparser.add_argument('-s', '--seq-dir', required=True, help='FASTQ directory (read-only)')
-    argparser.add_argument('-r', '--ref-dir', required=True, help='references directory (read-only)')
+    ref_mode = argparser.add_mutually_exclusive_group(required=True)
+    ref_mode.add_argument('-r', '--ref-dir', help='references directory (read-only)')
+    ref_mode.add_argument('--de-novo', action='store_true', help='assemble and assess samples without an external reference')
     argparser.add_argument('-o', '--out-dir', required=True, help='result files')
     argparser.add_argument('-t', '--tmp-dir', default='/tmp',
                            help=f'base directory for intermediate files: the run works in {RUN_PREFIX}<hash of -o>/ '
@@ -89,8 +95,10 @@ if __name__ == '__main__':
     argparser.add_argument('-d', '--dry-run', action='count', default=0)
     args = argparser.parse_args()
 
-    seq_dir, ref_dir, out_dir, table = (
-        Path(p).resolve() for p in (args.seq_dir, args.ref_dir, args.out_dir, args.table))
+    if args.de_novo and args.seq_format == 1:
+        argparser.error('--de-novo expects FASTQ files directly in --seq-dir and cannot use -f 1')
+    seq_dir, out_dir, table = (Path(p).resolve() for p in (args.seq_dir, args.out_dir, args.table))
+    ref_dir = Path(args.ref_dir).resolve() if args.ref_dir is not None else None
 
     base_tmp = Path(args.tmp_dir).resolve()
     check_dirs(seq_dir, ref_dir, out_dir, base_tmp)
@@ -106,17 +114,20 @@ if __name__ == '__main__':
     print(f'Run tmp: {run_tmp}', flush=True)
 
     config = vars(args)
-    config.update(seq_dir=str(seq_dir), ref_dir=str(ref_dir), out_dir=str(out_dir),
+    config.update(seq_dir=str(seq_dir), ref_dir=str(ref_dir) if ref_dir is not None else None, out_dir=str(out_dir),
                   tmp_dir=str(run_tmp), table=str(table))
 
+    read_only = [seq_dir, table]
+    if ref_dir is not None:
+        read_only.insert(1, ref_dir)
     success = False
     try:
         success = snakemake.snakemake(
             snakefile='Snakefile',
             config=config,
             cores=config['threads'],
-            use_singularity=True,
-            singularity_args=bind_args(ro=[seq_dir, ref_dir, table], rw=[run_tmp, out_dir]),
+            use_singularity=not args.dry_run,
+            singularity_args=bind_args(ro=read_only, rw=[run_tmp, out_dir]),
             default_resources=DefaultResources([f'tmpdir={str(sys_tmp)!r}']),
             dryrun=bool(args.dry_run),
             keepgoing=True,
@@ -127,7 +138,7 @@ if __name__ == '__main__':
             # rerun_triggers=['input'],
         )
     finally:
-        if not args.dry_run:
+        if not args.dry_run and not args.de_novo:
             status_path = out_dir / 'pipeline_status.tsv'
             status = make_status_table(
                 table=str(table),

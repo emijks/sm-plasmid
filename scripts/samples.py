@@ -1,4 +1,4 @@
-"""Сопоставление строк xlsx-таблицы с референсами и FASTQ-файлами.
+"""Сопоставление имён образцов из таблиц с FASTQ-файлами и референсами.
 
 Общий модуль для Snakefile и scripts/make_status_table.py, чтобы правила
 поиска файлов были одни и те же.
@@ -73,6 +73,38 @@ def find_fastq_lanes(seq_dir: str, seq_prefix: str):
         return [], [], f'R1/R2 lanes do not match (unpaired: {unpaired})'
     keys = sorted(r1)
     return [r1[k] for k in keys], [r2[k] for k in keys], None
+
+
+def map_de_novo_samples(table: str, seq_dir: str) -> list:
+    """Читает колонку Sample из CSV и ищет пары FASTQ в каталоге секвенирования."""
+    data = pd.read_csv(table, dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    if 'Sample' not in data:
+        raise ValueError('CSV must contain a Sample column')
+
+    records = []
+    seen = set()
+    for value in data['Sample']:
+        name = value.strip()
+        if not name:
+            continue
+        if name in ('.', '..') or any(char in name for char in ('/', '\\', '\n', '\r', '\0', '\t')):
+            raise ValueError(f'Invalid Sample name: {name!r}; expected a filename prefix')
+        if name in seen:
+            raise ValueError(f'Duplicate Sample name: {name!r}')
+        seen.add(name)
+        parsed = parse_sample_name(name)
+        order = parsed['order'] if parsed else None
+        r1, r2, fastq_error = find_fastq_lanes(seq_dir, name)
+        records.append({
+            'name': name,
+            'order': order,
+            'out_key': out_key(name, order),
+            'r1': r1,
+            'r2': r2,
+            'fastq_ok': fastq_error is None,
+            'fastq_error': fastq_error,
+        })
+    return records
 
 
 def map_samples(table: str, seq_dir: str, ref_dir: str, seq_format: int) -> list:
