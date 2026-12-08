@@ -384,6 +384,7 @@ rule assembly_coverage:
         coverage = out_dir + '/{sample}.assembly.coverage.tsv',
         flagstat = out_dir + '/{sample}.assembly.flagstat.txt',
         depth = temp(smp_tmp + '/{sample}/assembly.depth.tsv'),
+        primary_counts = temp(smp_tmp + '/{sample}/assembly.primary_counts.tsv'),
     params:
         work = work_dir('assembly_coverage'),
     log:
@@ -399,6 +400,12 @@ rule assembly_coverage:
             samtools coverage assembly.bam > {output.coverage:q}
             samtools flagstat assembly.bam > {output.flagstat:q}
             samtools depth -aa assembly.bam > {output.depth:q}
+            # Exclude unmapped (0x4), secondary (0x100), and supplementary (0x800) records.
+            samtools view -F 2308 assembly.bam \
+                | awk -F '\\t' '
+                    {{ mapped[$3]++; if ($5 == 0) mapq_zero[$3]++ }}
+                    END {{ for (name in mapped) printf "%s\\t%d\\t%d\\n", name, mapped[name], mapq_zero[name] }}
+                ' > {output.primary_counts:q}
         )
         rm -rf {params.work:q}
         '''
@@ -411,6 +418,7 @@ rule assembly_report:
         coverage = rules.assembly_coverage.output.coverage,
         flagstat = rules.assembly_coverage.output.flagstat,
         depth = rules.assembly_coverage.output.depth,
+        primary_counts = rules.assembly_coverage.output.primary_counts,
         fastqc_r1 = rules.fastqc.output.zip1,
         fastqc_r2 = rules.fastqc.output.zip2,
     output:
@@ -422,8 +430,8 @@ rule assembly_report:
     shell:
         LOG + '''
         python3 {input.generator:q} --sample={params.name:q} --coverage {input.coverage:q} \
-            --flagstat {input.flagstat:q} --depth {input.depth:q} --fastqc {input.fastqc_r1:q} \
-            {input.fastqc_r2:q} --output {output.html:q}
+            --flagstat {input.flagstat:q} --depth {input.depth:q} --primary-counts {input.primary_counts:q} \
+            --fastqc {input.fastqc_r1:q} {input.fastqc_r2:q} --output {output.html:q}
         '''
 
 
