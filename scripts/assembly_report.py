@@ -26,7 +26,6 @@ class Contig:
 class DepthSummary:
     positions: int = 0
     depth_sum: int = 0
-    bases_10x: int = 0
 
     @property
     def mean_depth(self):
@@ -64,8 +63,8 @@ def read_contig_alignments(path):
     with path.open(encoding='utf-8') as source:
         counts = {}
         for line in source:
-            name, mapped, mapq_zero = line.rstrip('\n').split('\t')
-            counts[name] = int(mapped), int(mapq_zero)
+            name, mapped, *_ = line.rstrip('\n').split('\t')
+            counts[name] = int(mapped)
     return counts
 
 
@@ -78,7 +77,6 @@ def read_depth_summaries(path, contigs):
             summary = summaries[name]
             summary.positions += 1
             summary.depth_sum += value
-            summary.bases_10x += value >= 10
     for contig in contigs:
         if summaries[contig.name].positions != contig.length:
             raise ValueError(f'Incomplete per-base depth for {contig.name}')
@@ -164,15 +162,10 @@ def render_fastqc_plots(plots_r1, plots_r2):
     return '\n'.join(figures) if figures else '<p class="note">FastQC plots unavailable.</p>'
 
 
-def format_fraction(numerator, denominator, digits=2):
-    return f'{numerator / denominator:.{digits}%}' if denominator else '—'
-
-
-def contig_row(contig, depth, mapped, mapq_zero, total_reads):
-    mapped_label = f'{mapped:,} ({format_fraction(mapped, total_reads)})' if total_reads else f'{mapped:,}'
-    return (contig.name, f'{contig.length:,}', mapped_label,
-            format_fraction(depth.bases_10x, contig.length),
-            f'{depth.mean_depth:,.1f}×', f'{contig.mean_mapq:.1f}', format_fraction(mapq_zero, mapped))
+def contig_row(contig, depth, mapped, total_reads):
+    mapped_fraction = f'{mapped / total_reads:.2%}' if total_reads else '—'
+    return (contig.name, f'{contig.length:,}', mapped_fraction,
+            f'{depth.mean_depth:,.1f}×', f'{contig.mean_mapq:.1f}')
 
 
 def render_table(headers, rows, status_columns=()):
@@ -193,7 +186,7 @@ def render_report(args):
     flagstat = args.flagstat.read_text(encoding='utf-8')
     total_reads, mapped_reads = primary_read_counts(flagstat)
     alignments = read_contig_alignments(args.primary_counts)
-    if sum(count for count, _ in alignments.values()) != mapped_reads:
+    if sum(alignments.values()) != mapped_reads:
         raise ValueError('Primary mapped read counts disagree with flagstat')
     mapped_fraction = f'{mapped_reads / total_reads:.1%}' if total_reads else 'Unavailable'
     total_length = sum(contig.length for contig in contigs)
@@ -207,9 +200,8 @@ def render_report(args):
         depth_plot(contig, ranges[contig.name], depths[contig.name].mean_depth) for contig in plots
     )
     contig_table = render_table(
-        ('Contig', 'Length (bp)', 'Mapped reads n (% of all)', 'Bases covered ≥10×',
-         'Mean depth', 'Mean MAPQ', 'Reads with MAPQ=0'),
-        (contig_row(contig, depths[contig.name], *alignments.get(contig.name, (0, 0)), total_reads)
+        ('Contig', 'Length (bp)', 'Mapped reads (% of all)', 'Mean depth', 'Mean MAPQ'),
+        (contig_row(contig, depths[contig.name], alignments.get(contig.name, 0), total_reads)
          for contig in contigs),
     )
     (qc_r1, plots_r1), (qc_r2, plots_r2) = (read_fastqc(path) for path in args.fastqc)
@@ -275,8 +267,7 @@ def render_report(args):
   <section>
     <h2>Contigs by length</h2>
     {contig_table}
-    <p class="note">Mapped read percentages use all trimmed reads. MAPQ=0 percentages use the primary reads
-      mapped to each contig and indicate low placement confidence.
+    <p class="note">Mapped read percentages count primary alignments against all trimmed reads.
       Circularity requires separate evidence that reads span the junction.</p>
   </section>
   <section>

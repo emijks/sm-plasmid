@@ -403,8 +403,8 @@ rule assembly_coverage:
             # Exclude unmapped (0x4), secondary (0x100), and supplementary (0x800) records.
             samtools view -F 2308 assembly.bam \
                 | awk -F '\\t' '
-                    {{ mapped[$3]++; if ($5 == 0) mapq_zero[$3]++ }}
-                    END {{ for (name in mapped) printf "%s\\t%d\\t%d\\n", name, mapped[name], mapq_zero[name] }}
+                    {{ mapped[$3]++ }}
+                    END {{ for (name in mapped) printf "%s\\t%d\\n", name, mapped[name] }}
                 ' > {output.primary_counts:q}
         )
         rm -rf {params.work:q}
