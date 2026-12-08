@@ -26,7 +26,6 @@ class Contig:
 class DepthSummary:
     positions: int = 0
     depth_sum: int = 0
-    bases_1x: int = 0
     bases_10x: int = 0
 
     @property
@@ -79,7 +78,6 @@ def read_depth_summaries(path, contigs):
             summary = summaries[name]
             summary.positions += 1
             summary.depth_sum += value
-            summary.bases_1x += value >= 1
             summary.bases_10x += value >= 10
     for contig in contigs:
         if summaries[contig.name].positions != contig.length:
@@ -173,7 +171,7 @@ def format_fraction(numerator, denominator, digits=2):
 def contig_row(contig, depth, mapped, mapq_zero, total_reads):
     mapped_label = f'{mapped:,} ({format_fraction(mapped, total_reads)})' if total_reads else f'{mapped:,}'
     return (contig.name, f'{contig.length:,}', mapped_label,
-            format_fraction(depth.bases_1x, contig.length), format_fraction(depth.bases_10x, contig.length),
+            format_fraction(depth.bases_10x, contig.length),
             f'{depth.mean_depth:,.1f}×', f'{contig.mean_mapq:.1f}', format_fraction(mapq_zero, mapped))
 
 
@@ -209,7 +207,7 @@ def render_report(args):
         depth_plot(contig, ranges[contig.name], depths[contig.name].mean_depth) for contig in plots
     )
     contig_table = render_table(
-        ('Contig', 'Length (bp)', 'Mapped reads n (% of all)', 'Bases covered ≥1×', 'Bases covered ≥10×',
+        ('Contig', 'Length (bp)', 'Mapped reads n (% of all)', 'Bases covered ≥10×',
          'Mean depth', 'Mean MAPQ', 'Reads with MAPQ=0'),
         (contig_row(contig, depths[contig.name], *alignments.get(contig.name, (0, 0)), total_reads)
          for contig in contigs),
